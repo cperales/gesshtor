@@ -33,7 +33,8 @@ privada se queda en memoria mientras la app está abierta.
   a cualquier otro sitio se cortan. Nada sale de tu ordenador hacia ningún otro lado, salvo dos cosas opcionales
   y apagadas por defecto: si activas la conexión con DEGIRO en Patrimonio, habla con `trader.degiro.nl`; y si
   enciendes que Claude clasifique los documentos que arrastras (ver abajo: si tienes Claude Code, se pregunta al
-  abrir la app), esos documentos, y solo esos, van a Anthropic.
+  abrir la app), esos documentos, y solo esos, van a Anthropic. Con tu propio modelo (`PANEL_CLASIFICAR=local`),
+  van solo a la dirección que le pongas.
 - La primera vez que se abre, antes de la contraseña, un aviso que hay que aceptar: proyecto personal, orientativo,
   sin garantía y bajo tu responsabilidad. Se acuerda en `gesshtor.json`, en la carpeta de tus datos.
 - La pantalla **Inicio**, en una columna: arriba, lo que no se ha podido traer y tu certificado si caduca en menos de
@@ -63,20 +64,38 @@ cerrado (ahí ya no se emite) se dice y no se guarda. Los gastos y las facturas 
 entran: así, si has perdido tu contabilidad, la rehaces y en Impuestos se compara trimestre a trimestre con lo que
 presentaste.
 
-Viene **apagado**, porque necesita Claude. Si tienes Claude Code (el comando `claude` en el PATH), al abrir la app
-te pregunta una vez si quieres usarlo, y se acuerda en `gesshtor.json`, en la carpeta de tus datos (para que vuelva
-a preguntar, borra de ahí `"claude"`). La variable manda sobre lo elegido:
+Viene **apagado**, porque necesita Claude o un modelo tuyo. Si tienes Claude Code (el comando `claude` en el PATH)
+o tu modelo contesta (ver abajo), al abrir la app te pregunta una vez con cuál quieres leerlos (o con ninguno), y se
+acuerda en `gesshtor.json`, en la carpeta de tus datos, como `"lector"` (para que vuelva a preguntar, bórralo de
+ahí). Si antes dijiste que no a Claude Code, vuelve a preguntar cuando hay un modelo tuyo. La variable manda sobre
+lo elegido:
 
 ```sh
 PANEL_CLASIFICAR=claude gesshtor --certificado …     # con Claude Code (el comando `claude`, con tu sesión)
 PANEL_CLASIFICAR=api ANTHROPIC_API_KEY=sk-ant-… gesshtor --certificado …   # con la API de Anthropic y tu clave
+PANEL_CLASIFICAR=local gesshtor --certificado …      # con tu modelo, por la API de OpenAI
 PANEL_CLASIFICAR=no gesshtor --certificado …         # apagado, aunque dijeras que sí
+```
+
+Tu modelo (`local`) tiene que ver imágenes y servir la API de OpenAI (`/v1/models` y `/v1/chat/completions` con
+`response_format` de tipo `json_schema`): llama-server con su `--mmproj`, vLLM, Ollama… Se configura con:
+
+```sh
+PANEL_LOCAL_URL=http://127.0.0.1:8080/v1     # dónde está su API, hasta /v1 (esta es la de por defecto)
+PANEL_LOCAL_CLAVE=…                          # su clave, si la pide (Authorization: Bearer)…
+PANEL_LOCAL_CLAVE_FICHERO=~/mi-modelo.key    # …o un fichero que la tiene
 ```
 
 - Con `claude`, cada documento se copia a una carpeta temporal y `claude -p --model haiku` solo puede leer ese
   fichero (sin tu configuración, sin MCP, sin guardar la sesión). Con `api`, va en base64 a `api.anthropic.com`,
   el único dominio nuevo, que solo se usa con esto encendido. En los dos casos el documento sale de tu ordenador
   hacia Anthropic; tus otros datos, no.
+- Con `local`, va a `PANEL_LOCAL_URL` (sin proxy ni redirecciones) con el modelo que diga su `/v1/models`: de un
+  PDF con texto se le manda el texto (lo lee mejor que una foto de la página); de uno escaneado, sus tres primeras
+  páginas en PNG (con `pdftoppm`, de poppler-utils); de una foto, la foto. Para saber qué es, sin pensar; para sacar
+  los datos, pensando (`chat_template_kwargs.enable_thinking`, que los modelos sin ese interruptor ignoran). Si
+  `PANEL_LOCAL_URL` es este ordenador (`localhost`, `127.x`), el documento no sale de él. Tarda más que Claude
+  (con Qwen3.6-35B-A3B en una GPU de 8 GB, unos 35 s por documento) y no cuesta nada.
 - Son dos preguntas pequeñas por documento (qué es y sus datos), con la respuesta en JSON: unos 0,2 céntimos de dólar
   y unos segundos por documento.
 - La respuesta no es de fiar: se comprueba (fechas, que base + IVA dé el total, que lo devengado menos lo deducido dé
@@ -168,7 +187,7 @@ src/
 │             formato común de dominio/inversiones.rs; no calculan nada
 ├─ red/       lo que comparten todos: el certificado y la conexión HTTPS (solo con sus dominios, Rust puro)
 ├─ sincronizar.rs  traer lo último de las dos con el certificado: lo presentado, los PDF y la Seguridad Social
-├─ clasificar/  (opcional) lo que arrastras: las rutas pegadas, preguntar a Claude Haiku (haiku.rs) y comprobar
+├─ clasificar/  (opcional) lo que arrastras: las rutas pegadas, preguntar a Claude Haiku o a tu modelo (haiku.rs) y comprobar
 │             lo que contesta y pasarlo a nómina, gasto o factura (entendido.rs)
 ├─ informe/   lo que enseñan las pantallas, como funciones puras: el año, el empleo, el autónomo, el inicio, las
 │             inversiones (inversiones.rs: lo declarado, FIFO, la recompra, la cuota del ahorro, el 720)
@@ -359,6 +378,7 @@ PANTALLA=Sueldo TECLAS="<down>" W=120 H=36 cargo test ver_pantalla -- --nocaptur
 DATOS=mi/carpeta SALIDA=/tmp/antes.txt cargo test instantaneas -- --ignored                    # todas, a un fichero
 PANTALLA=Facturas SALIDA=/tmp/f.json cargo test captura -- --ignored                             # una, con sus colores (JSON)
 CLASIFICAR=carpeta cargo test clasificar_de_verdad -- --ignored --nocapture                       # documentos de verdad, con Claude
+CLASIFICAR=carpeta PANEL_CLASIFICAR=local cargo test clasificar_de_verdad -- --ignored --nocapture  # …o con tu modelo
 ```
 
 - Cada prueba está en el fichero de lo que prueba. Ninguna necesita datos de nadie; los datos de prueba están en
