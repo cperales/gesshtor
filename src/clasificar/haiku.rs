@@ -1,11 +1,11 @@
-//! Preguntar a Claude Haiku por un documento, de una de dos formas (ver `Modo`): con el comando `claude` de Claude
+//! Preguntar por un documento, de una de tres formas (ver `Modo`): a Claude Haiku con el comando `claude` de Claude
 //! Code, que solo puede leer ese fichero (una copia en una carpeta temporal), o con la API de Anthropic y tu clave,
-//! con el documento en base64. Las dos piden la respuesta en JSON con un esquema (salida estructurada), pero eso no
-//! la hace de fiar: se comprueba en `entendido`.
+//! con el documento en base64; o a tu modelo local, por la API de OpenAI (`por_local`). Todas piden la respuesta en
+//! JSON con un esquema (salida estructurada), pero eso no la hace de fiar: se comprueba en `entendido`.
 //!
 //! Los prompts son pequeños: uno para saber qué es y otro para sacar los datos de cada cosa. Solo describen lo que
 //! hay que copiar del documento; lo fiscal (qué IVA se deduce, qué operación es) lo decide la app.
-use super::{Fichero, Modo};
+use super::{Fichero, Local, Modo};
 use crate::dominio::gasto::CATS;
 use crate::red::cliente::{Cliente, Cuerpo, DOMINIOS_ANTHROPIC};
 use serde_json::{json, Value};
@@ -128,6 +128,7 @@ pub fn preguntar(modo: &Modo, f: &Fichero, p: &Pregunta) -> Result<(Value, f64),
     match modo {
         Modo::Claude => por_claude(f, p),
         Modo::Api(clave) => por_api(clave, f, p),
+        Modo::Local(l) => por_local(l, f, p),
     }
 }
 
@@ -264,6 +265,147 @@ fn respuesta_api(codigo: u16, cuerpo: &[u8]) -> Result<(Value, f64), String> {
     }
 }
 
+/* ================= con tu modelo local ================= */
+
+/// Lo más que se espera a tu modelo local en una pregunta (lee las imágenes en la CPU y puede tener cola).
+const ESPERA_LOCAL: Duration = Duration::from_secs(300);
+/// Un PDF con menos letras que estas no tiene texto (es una foto escaneada): se mandan sus páginas como imágenes.
+const MIN_TEXTO_PDF: usize = 40;
+/// Las páginas de un PDF escaneado que se miran, como mucho, y a qué resolución.
+const PAGINAS_ESCANEADO: u32 = 3;
+const PPP_ESCANEADO: &str = "150";
+/// Lo más grande que se acepta de su respuesta.
+const MAX_RESPUESTA: u64 = 4 * 1024 * 1024;
+
+/// Un cliente para tu modelo local: sin proxy, sin redirecciones y sin cookies; solo a esa dirección.
+fn agente_local(espera: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder().proxy(None).max_redirects(0).http_status_as_error(false).timeout_global(Some(espera)).build().into()
+}
+
+fn traducir_local(l: &Local, e: &ureq::Error) -> String {
+    let host = l.host();
+    match e {
+        ureq::Error::Timeout(_) => format!("Tu modelo local ({host}) tarda demasiado: se ha parado."),
+        ureq::Error::ConnectionFailed | ureq::Error::Io(_) | ureq::Error::HostNotFound => format!("Tu modelo local no contesta en {host}: ¿está arrancado? ({e})"),
+        _ => format!("Error hablando con tu modelo local ({host}): {e}"),
+    }
+}
+
+/// El modelo que sirve (el primero de `/models`): para ponerlo en las preguntas y para saber, al abrir la app, si
+/// contesta.
+pub fn modelo_local(l: &Local, espera: Duration) -> Result<String, String> {
+    let mut p = agente_local(espera).get(format!("{}/models", l.url));
+    if let Some(c) = &l.clave {
+        p = p.header("Authorization", format!("Bearer {c}"));
+    }
+    let r = p.call().map_err(|e| traducir_local(l, &e))?;
+    let codigo = r.status().as_u16();
+    if codigo == 401 || codigo == 403 {
+        return Err(format!("Tu modelo local no acepta la clave: ponla en {} o {}.", super::VARIABLE_CLAVE_LOCAL, super::VARIABLE_FICHERO_CLAVE_LOCAL));
+    }
+    let bytes = r.into_body().with_config().limit(MAX_RESPUESTA).read_to_vec().map_err(|e| traducir_local(l, &e))?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|_| format!("Tu modelo local ha contestado algo raro a /models (código {codigo})."))?;
+    v.pointer("/data/0/id").and_then(Value::as_str).map(str::to_string).ok_or_else(|| "Tu modelo local no dice qué modelo tiene (/models vacío).".into())
+}
+
+/// Lo que se le enseña del documento: de un PDF con texto, su texto (lo lee mucho mejor que una foto de la página);
+/// de un PDF escaneado, sus primeras páginas como imágenes (con `pdftoppm`); de una foto, la foto.
+fn partes_local(f: &Fichero) -> Result<Vec<Value>, String> {
+    let imagen = |tipo: &str, bytes: &[u8]| json!({"type": "image_url", "image_url": {"url": format!("data:{tipo};base64,{}", crate::dominio::fmt::base64(bytes))}});
+    if f.tipo != "application/pdf" {
+        return Ok(vec![imagen(f.tipo, &f.bytes)]);
+    }
+    // El lector de PDF de la app; si un PDF raro lo hace fallar, como si no tuviera texto.
+    let texto = std::panic::catch_unwind(|| crate::hacienda::pdf::desde_bytes(&f.bytes).map(|d| d.texto())).ok().and_then(Result::ok).unwrap_or_default();
+    if texto.chars().filter(|c| c.is_alphanumeric()).count() >= MIN_TEXTO_PDF {
+        return Ok(vec![json!({"type": "text", "text": format!("El texto del documento (un PDF), línea a línea:\n\n{}", texto.trim())})]);
+    }
+    let paginas = paginas_pdf(f)?;
+    Ok(paginas.iter().map(|b| imagen("image/png", b)).collect())
+}
+
+/// Las primeras páginas de un PDF escaneado, en PNG, con `pdftoppm` (de poppler), en una carpeta temporal.
+fn paginas_pdf(f: &Fichero) -> Result<Vec<Vec<u8>>, String> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!("gesshtor-paginas-{}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed), f.huella));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("No se puede crear una carpeta temporal: {e}"))?;
+    let r = (|| {
+        std::fs::write(dir.join("documento.pdf"), &f.bytes).map_err(|e| format!("No se puede copiar el documento: {e}"))?;
+        let ultima = PAGINAS_ESCANEADO.to_string();
+        let st = Command::new("pdftoppm")
+            .args(["-png", "-r", PPP_ESCANEADO, "-f", "1", "-l", &ultima, "documento.pdf", "pagina"])
+            .current_dir(&dir)
+            .env_remove(crate::red::certificado::CLAVE_EN_EL_ENTORNO)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => "Este PDF no tiene texto (es una foto escaneada) y para verlo hace falta «pdftoppm» (poppler-utils).".to_string(),
+                _ => format!("No se puede ejecutar «pdftoppm»: {e}"),
+            })?;
+        if !st.success() {
+            return Err("Este PDF no tiene texto y «pdftoppm» no ha podido sacar sus páginas.".to_string());
+        }
+        let mut nombres: Vec<_> = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+        nombres.sort();
+        let v: Vec<Vec<u8>> = nombres.iter().filter_map(|p| std::fs::read(p).ok()).collect();
+        if v.is_empty() { Err("Este PDF no tiene texto ni páginas que ver.".to_string()) } else { Ok(v) }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    r
+}
+
+/// Con tu modelo local, por la API de OpenAI (`/chat/completions`): el documento (`partes_local`), la pregunta y el
+/// esquema en `response_format`. Para lo fácil (`low`), sin pensar; para sacar los datos, pensando. No cuesta nada.
+fn por_local(l: &Local, f: &Fichero, p: &Pregunta) -> Result<(Value, f64), String> {
+    let mut contenido = partes_local(f)?;
+    contenido.push(json!({"type": "text", "text": p.texto}));
+    let modelo = modelo_local(l, Duration::from_secs(10))?;
+    let cuerpo = json!({
+        "model": modelo,
+        "temperature": 0,
+        "max_tokens": 8000,
+        "chat_template_kwargs": {"enable_thinking": p.esfuerzo != "low"},
+        "messages": [{"role": "system", "content": SISTEMA}, {"role": "user", "content": contenido}],
+        "response_format": {"type": "json_schema", "json_schema": {"name": "respuesta", "strict": true, "schema": p.esquema}},
+    });
+    let bytes = serde_json::to_vec(&cuerpo).map_err(|e| e.to_string())?;
+    let mut pet = agente_local(ESPERA_LOCAL).post(format!("{}/chat/completions", l.url)).header("Content-Type", "application/json");
+    if let Some(c) = &l.clave {
+        pet = pet.header("Authorization", format!("Bearer {c}"));
+    }
+    let r = pet.send(&bytes[..]).map_err(|e| traducir_local(l, &e))?;
+    let codigo = r.status().as_u16();
+    let cuerpo = r.into_body().with_config().limit(MAX_RESPUESTA).read_to_vec().map_err(|e| traducir_local(l, &e))?;
+    respuesta_local(codigo, &cuerpo)
+}
+
+/// Lo que contesta la API de OpenAI: el JSON del mensaje, si ha terminado bien. Coste, 0.
+fn respuesta_local(codigo: u16, cuerpo: &[u8]) -> Result<(Value, f64), String> {
+    let v: Value = serde_json::from_slice(cuerpo).map_err(|_| format!("Tu modelo local ha contestado algo raro (código {codigo})."))?;
+    if codigo != 200 {
+        let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("error");
+        return Err(match codigo {
+            401 | 403 => format!("Tu modelo local no acepta la clave: ponla en {} o {}.", super::VARIABLE_CLAVE_LOCAL, super::VARIABLE_FICHERO_CLAVE_LOCAL),
+            _ => format!("Tu modelo local ha dado un error ({codigo}): {}", corto(msg)),
+        });
+    }
+    let eleccion = v.pointer("/choices/0").ok_or("Tu modelo local no ha contestado nada.")?;
+    match eleccion.get("finish_reason").and_then(Value::as_str) {
+        Some("stop") => {}
+        Some("length") => return Err("La respuesta de tu modelo local ha salido cortada.".into()),
+        otro => return Err(format!("Tu modelo local ha parado sin terminar ({}).", otro.unwrap_or("?"))),
+    }
+    let texto = eleccion.pointer("/message/content").and_then(Value::as_str).unwrap_or_default().trim();
+    // Por si lo pone entre ```json … ```.
+    let texto = texto.strip_prefix("```json").or_else(|| texto.strip_prefix("```")).map(|t| t.trim_end().trim_end_matches("```")).unwrap_or(texto);
+    match serde_json::from_str::<Value>(texto.trim()) {
+        Ok(o @ Value::Object(_)) => Ok((o, 0.0)),
+        _ => Err("Tu modelo local no ha contestado con los datos pedidos.".into()),
+    }
+}
+
 /// Un mensaje de error, de una línea y no muy largo.
 fn corto(s: &str) -> String {
     let l = s.lines().next().unwrap_or_default().trim();
@@ -313,6 +455,32 @@ mod tests {
         let o = orden(&std::env::temp_dir(), &["-p"], std::fs::File::create(&f).unwrap(), std::fs::File::create(&f).unwrap());
         assert!(o.get_envs().any(|(k, v)| k == crate::red::certificado::CLAVE_EN_EL_ENTORNO && v.is_none()));
         let _ = std::fs::remove_file(f);
+    }
+
+    /// Lo que devuelve tu modelo local: bien (también entre ```json), cortada, con error o con un texto que no es JSON.
+    #[test]
+    fn respuestas_del_modelo_local() {
+        let con = |fin: &str, texto: &str| json!({"choices": [{"finish_reason": fin, "message": {"role": "assistant", "content": texto, "reasoning_content": "pienso"}}]}).to_string();
+        let (v, c) = respuesta_local(200, con("stop", r#"{"tipo":"gasto","que":"un tique"}"#).as_bytes()).unwrap();
+        assert_eq!((v["tipo"].as_str(), c), (Some("gasto"), 0.0));
+        let (v, _) = respuesta_local(200, con("stop", "```json\n{\"tipo\":\"nomina\",\"que\":\"x\"}\n```").as_bytes()).unwrap();
+        assert_eq!(v["tipo"], json!("nomina"));
+        assert!(respuesta_local(200, con("length", "{\"tipo\":").as_bytes()).unwrap_err().contains("cortada"));
+        assert!(respuesta_local(200, con("stop", "Es una nómina").as_bytes()).unwrap_err().contains("datos pedidos"));
+        assert!(respuesta_local(401, br#"{"error":{"message":"invalid api key"}}"#).unwrap_err().contains("PANEL_LOCAL_CLAVE"));
+        assert!(respuesta_local(400, br#"{"error":{"message":"mal"}}"#).unwrap_err().contains("(400): mal"));
+        assert!(respuesta_local(502, b"<html>").unwrap_err().contains("502"));
+    }
+
+    /// De un PDF escaneado (sin texto) se mandan sus páginas como imágenes; de una foto, la foto.
+    #[test]
+    fn lo_que_ve_el_modelo_local() {
+        let foto = Fichero { nombre: "t.png".into(), tipo: "image/png", bytes: vec![1, 2, 3], huella: "abc".into() };
+        let v = partes_local(&foto).unwrap();
+        assert_eq!(v[0]["image_url"]["url"], json!("data:image/png;base64,AQID"));
+        // Un «PDF» que no se puede leer: sin texto, se intenta ver como páginas (y no las tiene).
+        let roto = Fichero { nombre: "x.pdf".into(), tipo: "application/pdf", bytes: b"%PDF-1.4 inventado".to_vec(), huella: "def".into() };
+        assert!(partes_local(&roto).is_err());
     }
 
     /// Lo que devuelve la API: bien, rechazada, cortada, con error o con un texto que no es JSON.

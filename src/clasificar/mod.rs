@@ -1,13 +1,14 @@
 //! Arrastrar documentos al terminal y que Claude Haiku diga qué son —una nómina, un gasto o un ingreso— y saque sus
 //! datos, para apuntarlos donde van: Empleo › Nóminas, Autónomo › Gastos o Autónomo › Facturas. Es opcional y
-//! viene apagado: si tienes Claude Code, la app pregunta al abrirse (una vez) si quieres usarlo (`elegir_claude`); y
-//! se enciende o se apaga siempre con la variable `PANEL_CLASIFICAR` (ver `Modo`). Apagado, la app no habla con
-//! nadie más que Hacienda y la Seguridad Social; encendido, cada documento que arrastras va a Anthropic (por el
-//! comando `claude` o por su API) con un prompt fijo, sin más datos tuyos.
+//! viene apagado: si tienes Claude Code o un modelo local que contesta, la app pregunta al abrirse (una vez) con cuál
+//! (`elegir`); y se enciende o se apaga siempre con la variable `PANEL_CLASIFICAR` (ver `Modo`). Apagado, la app no
+//! habla con nadie más que Hacienda y la Seguridad Social; encendido, cada documento que arrastras va a Anthropic (por
+//! el comando `claude` o por su API) o a tu modelo local (`Local`, la API de OpenAI) con un prompt fijo, sin más datos
+//! tuyos.
 //!
 //! - `mod.rs`: si está encendido, las rutas que pega el terminal al soltar ficheros, qué ficheros valen, su huella
 //!   (para no meter dos veces el mismo) y su copia en `documentos/`; y `clasificar`, que lo junta todo.
-//! - `haiku.rs`: las dos formas de preguntar a Claude Haiku y los prompts, uno pequeño para cada cosa.
+//! - `haiku.rs`: las formas de preguntar (Claude Haiku o tu modelo local) y los prompts, uno pequeño para cada cosa.
 //! - `entendido.rs`: lo que contesta, comprobado (no es de fiar), y su paso a nómina, gasto o factura con las reglas
 //!   del IVA y del IRPF.
 mod entendido;
@@ -20,21 +21,55 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// La variable que lo enciende: `claude` o `api`.
+/// La variable que lo enciende: `claude`, `api` o `local`.
 pub const VARIABLE: &str = "PANEL_CLASIFICAR";
 
+/// Tu modelo local (`PANEL_CLASIFICAR=local`, o elegido al abrir la app): la dirección de su API (la de OpenAI,
+/// acabada en `/v1`, como la de llama-server) y su clave si la pide, tal cual o en un fichero.
+pub const VARIABLE_URL_LOCAL: &str = "PANEL_LOCAL_URL";
+pub const VARIABLE_CLAVE_LOCAL: &str = "PANEL_LOCAL_CLAVE";
+pub const VARIABLE_FICHERO_CLAVE_LOCAL: &str = "PANEL_LOCAL_CLAVE_FICHERO";
+/// Sin `PANEL_LOCAL_URL`, aquí.
+pub const URL_LOCAL: &str = "http://127.0.0.1:8080/v1";
+
 /// Cómo se enciende, para decírselo a quien arrastra algo con esto apagado.
-pub const COMO_ENCENDER: &str = "Para que Claude clasifique lo que arrastras, instala Claude Code (la app te preguntará al abrirse si quieres usarlo) o abre la app con PANEL_CLASIFICAR=api y tu clave en ANTHROPIC_API_KEY.";
+pub const COMO_ENCENDER: &str = "Para que Claude clasifique lo que arrastras, instala Claude Code (la app te preguntará al abrirse si quieres usarlo) o abre la app con PANEL_CLASIFICAR=api y tu clave en ANTHROPIC_API_KEY. Con tu propio modelo (con visión y la API de OpenAI, en PANEL_LOCAL_URL): PANEL_CLASIFICAR=local.";
 
 /// Lo que se le dice a quien dijo que no al abrir la app y arrastra algo.
-pub const DIJISTE_QUE_NO: &str = "Al abrir la app dijiste que no a Claude: lo que arrastras no se manda a nadie. Para usarlo, ábrela con PANEL_CLASIFICAR=claude, o borra «claude» de gesshtor.json (en tu carpeta de datos) y te lo volverá a preguntar.";
+pub const DIJISTE_QUE_NO: &str = "Al abrir la app dijiste que no querías que se leyera lo que arrastras: no se manda a nadie. Para usarlo, ábrela con PANEL_CLASIFICAR=claude (o =local, tu modelo), o borra «lector» de gesshtor.json (en tu carpeta de datos) y te lo volverá a preguntar.";
 
-/// Lo elegido al abrir la app, si tienes Claude Code: usarlo o no (`elegir_claude`). La variable manda sobre esto.
-static ELEGIDO: OnceLock<bool> = OnceLock::new();
+/// Quién lee los documentos, elegido al abrir la app (y recordado en `gesshtor.json`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Lector {
+    /// Claude Code (el comando `claude`): cada documento va a Anthropic.
+    Claude,
+    /// Tu modelo local (`Local`): no va a nadie más.
+    Local,
+    /// Nadie: lo que arrastras no se lee.
+    Ninguno,
+}
 
-/// Lo que se ha elegido al abrir la app (o lo de la última vez): con Claude Code o sin nadie.
-pub fn elegir_claude(si: bool) {
-    let _ = ELEGIDO.set(si);
+impl Lector {
+    /// Cómo se guarda en `gesshtor.json`.
+    pub fn nombre(self) -> &'static str {
+        match self {
+            Lector::Claude => "claude",
+            Lector::Local => "local",
+            Lector::Ninguno => "no",
+        }
+    }
+
+    pub fn de(t: &str) -> Option<Lector> {
+        [Lector::Claude, Lector::Local, Lector::Ninguno].into_iter().find(|l| l.nombre() == t)
+    }
+}
+
+/// Lo elegido al abrir la app (`elegir`). La variable manda sobre esto.
+static ELEGIDO: OnceLock<Lector> = OnceLock::new();
+
+/// Lo que se ha elegido al abrir la app (o lo de la última vez): Claude Code, tu modelo local o nadie.
+pub fn elegir(l: Lector) {
+    let _ = ELEGIDO.set(l);
 }
 
 /// ¿Está el comando `claude` (Claude Code) en el PATH? (En Windows, `claude.exe`: el de npm, `claude.cmd`, no se
@@ -44,25 +79,90 @@ pub fn claude_instalado() -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(nombre).is_file()))
 }
 
-/// Cómo se pregunta a Claude Haiku.
+/// Tu modelo local: dónde está su API (la de OpenAI) y su clave, si la pide.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Local {
+    /// Hasta `/v1`, sin la barra final.
+    pub url: String,
+    pub clave: Option<String>,
+}
+
+impl Local {
+    /// De `PANEL_LOCAL_URL` (o `URL_LOCAL`) y `PANEL_LOCAL_CLAVE` o `PANEL_LOCAL_CLAVE_FICHERO`.
+    pub fn del_entorno() -> Result<Local, String> {
+        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let fichero = var(VARIABLE_FICHERO_CLAVE_LOCAL);
+        let clave = match (var(VARIABLE_CLAVE_LOCAL), fichero) {
+            (Some(c), _) => Some(c),
+            (None, Some(f)) => {
+                let c = std::fs::read_to_string(&f).map_err(|e| format!("No se puede leer la clave de tu modelo ({VARIABLE_FICHERO_CLAVE_LOCAL}={f}): {e}"))?;
+                Some(c.trim().to_string()).filter(|c| !c.is_empty())
+            }
+            (None, None) => None,
+        };
+        Local::con(var(VARIABLE_URL_LOCAL).as_deref().unwrap_or(URL_LOCAL), clave)
+    }
+
+    fn con(url: &str, clave: Option<String>) -> Result<Local, String> {
+        let url = url.trim().trim_end_matches('/');
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err(format!("{VARIABLE_URL_LOCAL}={url} no vale: tiene que empezar por http:// o https:// (como {URL_LOCAL})."));
+        }
+        Ok(Local { url: url.to_string(), clave })
+    }
+
+    /// El ordenador al que va (`127.0.0.1:8080`).
+    pub fn host(&self) -> &str {
+        self.url.split("://").nth(1).unwrap_or_default().split(['/', '?', '#']).next().unwrap_or_default()
+    }
+
+    /// ¿Es este ordenador? (localhost, 127.x.x.x o ::1): entonces lo que arrastras no sale de él.
+    pub fn en_este_ordenador(&self) -> bool {
+        let h = self.host();
+        let h = if let Some(r) = h.strip_prefix('[') { r.split(']').next().unwrap_or_default() } else { h.rsplit_once(':').map_or(h, |(a, _)| a) };
+        h.eq_ignore_ascii_case("localhost") || h.starts_with("127.") || h == "::1"
+    }
+}
+
+/// ¿Contesta tu modelo local? (Para preguntar al abrir la app.) El modelo y dónde está, si contesta enseguida.
+pub fn local_disponible() -> Option<(Local, String)> {
+    let l = Local::del_entorno().ok()?;
+    let m = haiku::modelo_local(&l, std::time::Duration::from_millis(1500)).ok()?;
+    Some((l, m))
+}
+
+/// Cómo se pregunta por un documento.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Modo {
     /// Con el comando `claude` (Claude Code) ya instalado y con sesión: `PANEL_CLASIFICAR=claude`.
     Claude,
     /// Con la API de Anthropic y tu clave: `PANEL_CLASIFICAR=api` y `ANTHROPIC_API_KEY`.
     Api(String),
+    /// Con tu modelo local (la API de OpenAI): `PANEL_CLASIFICAR=local`.
+    Local(Local),
+}
+
+impl Modo {
+    /// Quién lee, para los mensajes («Claude está leyendo…»).
+    pub fn quien(&self) -> &'static str {
+        match self {
+            Modo::Claude | Modo::Api(_) => "Claude",
+            Modo::Local(_) => "Tu modelo local",
+        }
+    }
 }
 
 /// El modo elegido con las variables de entorno o, sin ellas, al abrir la app; si no hay ninguno, cómo encenderlo.
 pub fn modo() -> Result<Modo, String> {
-    modo_de(std::env::var(VARIABLE).ok().as_deref(), std::env::var("ANTHROPIC_API_KEY").ok().as_deref(), ELEGIDO.get().copied())
+    modo_de(std::env::var(VARIABLE).ok().as_deref(), std::env::var("ANTHROPIC_API_KEY").ok().as_deref(), ELEGIDO.get().copied(), Local::del_entorno)
 }
 
-fn modo_de(variable: Option<&str>, clave: Option<&str>, elegido: Option<bool>) -> Result<Modo, String> {
+fn modo_de(variable: Option<&str>, clave: Option<&str>, elegido: Option<Lector>, local: impl FnOnce() -> Result<Local, String>) -> Result<Modo, String> {
     match variable.unwrap_or_default().trim().to_lowercase().as_str() {
         "" => match elegido {
-            Some(true) => Ok(Modo::Claude),
-            Some(false) => Err(DIJISTE_QUE_NO.into()),
+            Some(Lector::Claude) => Ok(Modo::Claude),
+            Some(Lector::Local) => local().map(Modo::Local),
+            Some(Lector::Ninguno) => Err(DIJISTE_QUE_NO.into()),
             None => Err(COMO_ENCENDER.into()),
         },
         "claude" => Ok(Modo::Claude),
@@ -70,8 +170,9 @@ fn modo_de(variable: Option<&str>, clave: Option<&str>, elegido: Option<bool>) -
             Some(c) => Ok(Modo::Api(c.to_string())),
             None => Err("Con PANEL_CLASIFICAR=api hace falta tu clave de la API en ANTHROPIC_API_KEY.".into()),
         },
+        "local" => local().map(Modo::Local),
         "no" | "0" => Err(COMO_ENCENDER.into()),
-        x => Err(format!("PANEL_CLASIFICAR={x} no vale: usa «claude» o «api».")),
+        x => Err(format!("PANEL_CLASIFICAR={x} no vale: usa «claude», «api» o «local».")),
     }
 }
 
@@ -339,14 +440,32 @@ mod tests {
     /// La variable manda; sin ella, lo elegido al abrir la app; y sin nada, cómo encenderlo.
     #[test]
     fn modo_y_como_encenderlo() {
-        assert_eq!(modo_de(Some("claude"), None, None), Ok(Modo::Claude));
-        assert_eq!(modo_de(Some(" API "), Some("sk-x"), None), Ok(Modo::Api("sk-x".into())));
-        assert!(modo_de(Some("api"), Some(" "), None).unwrap_err().contains("ANTHROPIC_API_KEY"));
-        assert_eq!(modo_de(None, Some("sk-x"), None).unwrap_err(), COMO_ENCENDER);
-        assert!(modo_de(Some("sí"), None, None).unwrap_err().contains("no vale"));
-        assert_eq!(modo_de(None, None, Some(true)), Ok(Modo::Claude));
-        assert_eq!(modo_de(None, None, Some(false)).unwrap_err(), DIJISTE_QUE_NO);
-        assert_eq!(modo_de(Some("no"), None, Some(true)).unwrap_err(), COMO_ENCENDER, "la variable manda");
+        let l = || Local::con(URL_LOCAL, None);
+        assert_eq!(modo_de(Some("claude"), None, None, l), Ok(Modo::Claude));
+        assert_eq!(modo_de(Some(" API "), Some("sk-x"), None, l), Ok(Modo::Api("sk-x".into())));
+        assert!(modo_de(Some("api"), Some(" "), None, l).unwrap_err().contains("ANTHROPIC_API_KEY"));
+        assert_eq!(modo_de(None, Some("sk-x"), None, l).unwrap_err(), COMO_ENCENDER);
+        assert!(modo_de(Some("sí"), None, None, l).unwrap_err().contains("no vale"));
+        assert_eq!(modo_de(None, None, Some(Lector::Claude), l), Ok(Modo::Claude));
+        assert_eq!(modo_de(None, None, Some(Lector::Ninguno), l).unwrap_err(), DIJISTE_QUE_NO);
+        assert_eq!(modo_de(Some("no"), None, Some(Lector::Claude), l).unwrap_err(), COMO_ENCENDER, "la variable manda");
+        // Tu modelo local: con la variable o elegido al abrir la app; si está mal configurado, por qué.
+        let local = Modo::Local(Local { url: URL_LOCAL.into(), clave: None });
+        assert_eq!(modo_de(Some("local"), None, Some(Lector::Claude), l), Ok(local.clone()));
+        assert_eq!(modo_de(None, None, Some(Lector::Local), l), Ok(local));
+        assert!(modo_de(None, None, Some(Lector::Local), || Local::con("127.0.0.1:8080", None)).unwrap_err().contains("http://"));
+        assert_eq!(Lector::de("local"), Some(Lector::Local));
+        assert_eq!(Lector::de("no"), Some(Lector::Ninguno));
+        assert_eq!(Lector::de("otro"), None);
+    }
+
+    /// ¿Lo que arrastras se queda en este ordenador? Según a dónde va tu modelo local.
+    #[test]
+    fn local_en_este_ordenador() {
+        let en = |u: &str| Local::con(u, None).unwrap().en_este_ordenador();
+        assert!(en("http://127.0.0.1:8080/v1/") && en("http://localhost:8080/v1") && en("http://[::1]:8080/v1") && en("http://127.0.0.1/v1"));
+        assert!(!en("http://192.168.0.21:8080/v1") && !en("https://nobara-laptop.tail9a9c80.ts.net:8080/v1") && !en("http://localhost.example.com/v1"));
+        assert_eq!(Local::con("http://127.0.0.1:8080/v1/", None).unwrap().url, "http://127.0.0.1:8080/v1");
     }
 
     #[test]
