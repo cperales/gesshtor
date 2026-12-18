@@ -48,19 +48,22 @@ autores no responden de ningún daño, sanción, recargo o perjuicio que se deri
 Comprueba siempre los datos oficiales antes de presentar o pagar nada. Lo usas bajo tu
 exclusiva responsabilidad.";
 
-/// Lo que se pregunta si tienes Claude Code (una vez; ver `al_empezar`).
+/// Lo que se pregunta si tienes Claude Code y no hay ningún modelo local (una vez; ver `al_empezar`).
 const PREGUNTA_CLAUDE: &str = "Tienes Claude Code. ¿Quieres usarlo para que la app lea los documentos que arrastres
 (nóminas, facturas, tiques)? Cada uno se manda a Anthropic para entenderlo; si no, no se
 manda nada. (s/N): ";
 
-/// Lo que se recuerda en la carpeta de datos, en `gesshtor.json`: cuándo se aceptó el aviso y si se quiere usar
-/// Claude Code.
+/// Lo que se recuerda en la carpeta de datos, en `gesshtor.json`: cuándo se aceptó el aviso y quién lee lo que
+/// arrastras.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Default, PartialEq)]
 #[serde(default)]
 struct Preferencias {
     /// Cuándo se aceptó el aviso («2026-12-02»); vacío, aún no.
     aviso: String,
-    /// Con Claude Code: si se quiere que lea lo que arrastras (None: aún no se ha preguntado).
+    /// Quién lee lo que arrastras: «claude», «local» o «no» (None: aún no se ha preguntado). Ver `clasificar::Lector`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lector: Option<String>,
+    /// Lo de antes de `lector`: con Claude Code o no. Se lee (si no hay `lector`) y no se vuelve a escribir.
     #[serde(skip_serializing_if = "Option::is_none")]
     claude: Option<bool>,
 }
@@ -92,10 +95,47 @@ fn preguntar(texto: &str) -> bool {
     std::io::stdin().read_line(&mut l).is_ok() && es_si(&l)
 }
 
+/// Una de varias opciones, por su número (Enter o lo que no vale: la última, que es «ninguno»).
+fn elegir_de(texto: &str, n: usize) -> usize {
+    eprint!("{texto}");
+    let _ = std::io::stderr().flush();
+    let mut l = String::new();
+    let _ = std::io::stdin().read_line(&mut l);
+    opcion(&l, n)
+}
+
+fn opcion(l: &str, n: usize) -> usize {
+    l.trim().parse::<usize>().ok().filter(|k| (1..=n).contains(k)).map_or(n - 1, |k| k - 1)
+}
+
+/// Quién lee lo que arrastras, preguntado: entre Claude Code (si lo tienes) y tu modelo local (si contesta), o nadie.
+fn preguntar_lector(claude: bool, local: Option<&(clasificar::Local, String)>) -> clasificar::Lector {
+    use clasificar::Lector;
+    let Some((l, modelo)) = local else {
+        return if preguntar(PREGUNTA_CLAUDE) { Lector::Claude } else { Lector::Ninguno };
+    };
+    let mut opciones: Vec<(Lector, String)> = Vec::new();
+    if claude {
+        opciones.push((Lector::Claude, "Claude Code: cada documento se manda a Anthropic.".into()));
+    }
+    let donde = if l.en_este_ordenador() { "no salen de este ordenador".to_string() } else { format!("van a {}", l.host()) };
+    opciones.push((Lector::Local, format!("Tu modelo local ({modelo}, en {}): los documentos {donde}.", l.url)));
+    opciones.push((Lector::Ninguno, "Ninguno: no se manda nada.".into()));
+    let mut texto = String::from("¿Quieres que la app lea los documentos que arrastres (nóminas, facturas, tiques)? ¿Con qué?\n");
+    for (k, (_, o)) in opciones.iter().enumerate() {
+        texto += &format!("  {}) {o}\n", k + 1);
+    }
+    texto += &format!("Elige un número (Enter: {}): ", opciones.len());
+    opciones[elegir_de(&texto, opciones.len())].0
+}
+
 /// Antes de pedir la contraseña: el aviso (la primera vez, para aceptarlo; sin terminal, solo se enseña) y, si
-/// tienes Claude Code y no lo has dicho ya (ni con `PANEL_CLASIFICAR`), si quieres usarlo (`con_ventana`: solo si se
-/// abre la app, que es donde se arrastra). Lo elegido se recuerda en la carpeta de datos.
+/// tienes Claude Code o un modelo local que contesta y no has dicho ya quién lee lo que arrastras (ni con
+/// `PANEL_CLASIFICAR`), con qué (`con_ventana`: solo si se abre la app, que es donde se arrastra). Lo elegido se
+/// recuerda en la carpeta de datos. Si dijiste que no a Claude Code antes de que hubiera modelo local, se vuelve a
+/// preguntar cuando lo hay.
 fn al_empezar(dir: &Path, con_ventana: bool) {
+    use clasificar::Lector;
     let mut p = Preferencias::de(dir);
     let interactivo = std::io::stdin().is_terminal();
     if p.aviso.is_empty() {
@@ -108,13 +148,25 @@ fn al_empezar(dir: &Path, con_ventana: bool) {
             p.guardar(dir);
         }
     }
-    if con_ventana && interactivo && p.claude.is_none() && std::env::var_os(clasificar::VARIABLE).is_none() && clasificar::claude_instalado() {
-        eprintln!();
-        p.claude = Some(preguntar(PREGUNTA_CLAUDE));
-        p.guardar(dir);
+    let mut lector = p.lector.as_deref().and_then(Lector::de).or(match p.claude {
+        Some(true) => Some(Lector::Claude),
+        _ => None,
+    });
+    if con_ventana && interactivo && lector.is_none() && std::env::var_os(clasificar::VARIABLE).is_none() {
+        let claude = clasificar::claude_instalado();
+        let local = clasificar::local_disponible();
+        if claude && p.claude.is_none() || local.is_some() {
+            eprintln!();
+            let l = preguntar_lector(claude, local.as_ref());
+            (p.lector, p.claude, lector) = (Some(l.nombre().into()), None, Some(l));
+            p.guardar(dir);
+        }
     }
-    if let Some(si) = p.claude {
-        clasificar::elegir_claude(si);
+    if lector.is_none() && p.claude == Some(false) {
+        lector = Some(Lector::Ninguno);
+    }
+    if let Some(l) = lector {
+        clasificar::elegir(l);
     }
 }
 
@@ -304,9 +356,14 @@ mod tests {
         assert!(es_si("s\n") && es_si(" Sí ") && es_si("YES") && !es_si("") && !es_si("n") && !es_si("no"));
         let dir = std::env::temp_dir().join(format!("gesshtor-pref-{}", gesshtor::dominio::uid()));
         assert_eq!(Preferencias::de(&dir), Preferencias::default());
-        let p = Preferencias { aviso: "2026-12-02".into(), claude: Some(false) };
+        let p = Preferencias { aviso: "2026-12-02".into(), lector: Some("local".into()), claude: None };
         p.guardar(&dir);
         assert_eq!(Preferencias::de(&dir), p);
+        // El de antes (sin «lector»), se sigue leyendo.
+        std::fs::write(dir.join(PREFERENCIAS), r#"{"aviso": "2026-12-18", "claude": false}"#).unwrap();
+        assert_eq!(Preferencias::de(&dir), Preferencias { aviso: "2026-12-18".into(), lector: None, claude: Some(false) });
+        // Las opciones: su número; Enter o lo que no vale, la última («ninguno»).
+        assert_eq!((opcion("1\n", 3), opcion(" 2 ", 3), opcion("\n", 3), opcion("7", 3), opcion("s", 2)), (0, 1, 2, 2, 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

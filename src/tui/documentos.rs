@@ -169,6 +169,11 @@ impl Documentos {
         self.vista == Vista::Revisando && !self.cola.is_empty()
     }
 
+    /// Quién lee los documentos («Claude», «Tu modelo local»), para los mensajes.
+    fn quien(&self) -> &'static str {
+        self.modo.as_ref().map_or("Claude", Modo::quien)
+    }
+
     /// ¿Se está clasificando alguno?
     pub fn ocupado(&self) -> bool {
         !self.en_marcha.is_empty()
@@ -180,8 +185,8 @@ impl Documentos {
         let total = self.lista.len().max(faltan);
         match (faltan, total) {
             (0, _) => None,
-            (1, 1) => Some("Claude está leyendo un documento…".into()),
-            _ => Some(format!("Claude está leyendo tus documentos: {} de {total} leídos…", total - faltan)),
+            (1, 1) => Some(format!("{} está leyendo un documento…", self.quien())),
+            _ => Some(format!("{} está leyendo tus documentos: {} de {total} leídos…", self.quien(), total - faltan)),
         }
     }
 
@@ -277,7 +282,8 @@ impl Documentos {
         }
         let n = ficheros.len();
         self.soltado = Some((Instant::now(), rutas.len()));
-        ctx.info(if n == 1 { "Claude está leyendo el documento…".to_string() } else { format!("Claude está leyendo {n} documentos…") });
+        let quien = modo.quien();
+        ctx.info(if n == 1 { format!("{quien} está leyendo el documento…") } else { format!("{quien} está leyendo {n} documentos…") });
         // En las pruebas no se pregunta a Claude: lo que contesta lo manda la prueba (ver `llega`).
         if cfg!(test) {
             return;
